@@ -1,31 +1,26 @@
+# CI/CD for sealion (from the hetzner-deploy skill template).
+# CI runs on every push and PR. Deploy runs on main only, after CI is green,
+# never two at once: it SSHes into the Hetzner box and rolls the compose stack forward.
 name: CI/CD
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch: # the "Run workflow" button: redeploy main without a new commit
 
-# Allow the deploy job's GITHUB_TOKEN to create GitHub Deployment objects
-# (these are what populate the repo's "Deployments" panel).
 permissions:
   contents: read
-  deployments: write
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # CI gate: lint, build, and test on every push and PR. Deploy waits on this,
-  # so broken code never reaches the VPS.
-  # ---------------------------------------------------------------------------
   ci:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22 # matches the Docker/prod runtime
           cache: pnpm
@@ -38,41 +33,25 @@ jobs:
       - run: pnpm build
       - run: pnpm --recursive test
 
-  # ---------------------------------------------------------------------------
-  # CD: SSH into Hetzner and roll the stack forward. Only on pushes to main,
-  # and only once CI is green.
-  # ---------------------------------------------------------------------------
   deploy:
     needs: ci
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    # A second push waits for the running deploy instead of racing it on the box.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    # Creates the GitHub Deployment (the repo's Deployments panel) and marks it
+    # success or failure along with this job.
+    permissions:
+      contents: read
+      deployments: write
+    environment:
+      name: production
+      url: https://sealion.pinniped.app
     steps:
-      - name: Start GitHub deployment
-        id: deployment
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const deployment = await github.rest.repos.createDeployment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              ref: context.sha,
-              environment: 'production',
-              production_environment: true,
-              required_contexts: [],
-              auto_merge: false,
-              description: 'Deploy to Hetzner',
-            });
-            core.setOutput('id', deployment.data.id);
-            await github.rest.repos.createDeploymentStatus({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              deployment_id: deployment.data.id,
-              state: 'in_progress',
-              description: 'Deploying to Hetzner…',
-            });
-
       - name: Deploy to Hetzner
-        uses: appleboy/ssh-action@55dabf81b49d4120609345970c91507e2d734799  # v1.0.0
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         with:
           host: ${{ secrets.SERVER_IP }}
           username: deploy
@@ -84,7 +63,8 @@ jobs:
           script: |
             set -e
             cd ~/sealion
-            git pull
+            # --ff-only: if the server's checkout has diverged, fail loudly instead of merging.
+            git pull --ff-only
             compose="docker compose -f docker-compose.prod.yml"
             echo "::group::Build images"
             $compose build
@@ -93,8 +73,10 @@ jobs:
             # `up -d` returns as soon as containers are created, even if the sync
             # server then crash-loops. Wait for it to report that it is listening.
             for i in $(seq 1 30); do
-              if $compose logs sealion-sync 2>&1 | grep -q "Listening on port"; then
+              if $compose logs sealion-sync 2>&1 | grep -qF "Listening on port"; then
                 echo "Sync server is up."
+                # Building on the box leaves dangling images behind; reclaim the disk.
+                docker image prune -f >/dev/null || true
                 exit 0
               fi
               sleep 2
@@ -103,21 +85,19 @@ jobs:
             $compose logs --tail 100 sealion-sync
             exit 1
 
-      - name: Finish GitHub deployment
-        if: always()
-        uses: actions/github-script@v7
+      # The step above only proves the sync server booted. This proves the path a
+      # visitor takes: DNS → Cloudflare → Caddy → TLS → sealion-web.
+      - name: Smoke test public URL
         env:
-          DEPLOYMENT_ID: ${{ steps.deployment.outputs.id }}
-          JOB_STATUS: ${{ job.status }}
-        with:
-          script: |
-            const state = process.env.JOB_STATUS === 'success' ? 'success' : 'failure';
-            await github.rest.repos.createDeploymentStatus({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              deployment_id: Number(process.env.DEPLOYMENT_ID),
-              state,
-              environment_url: 'https://sealion.pinniped.app',
-              log_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-              description: state === 'success' ? 'Deployed to Hetzner' : 'Deploy failed',
-            });
+          URL: https://sealion.pinniped.app
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS -o /dev/null --max-time 10 "$URL"; then
+              echo "$URL is serving."
+              exit 0
+            fi
+            sleep 3
+          done
+          curl -sS -o /dev/null -w 'last status: %{http_code}\n' --max-time 10 "$URL" || true
+          echo "::error::$URL never returned a success status. 502: check the Caddyfile route (service name, port, web network). Cloudflare 525/526: Caddy has no cert or block for this host. 521/522: Cloudflare can't reach the box."
+          exit 1
